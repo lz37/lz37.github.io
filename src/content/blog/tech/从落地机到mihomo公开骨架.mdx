@@ -1,0 +1,181 @@
+---
+title: 从一台落地机和它配套的分组，到 mihomo 的公开骨架
+date: "2026-11-26 22:30:00"
+updated: "2026-11-26 22:30:00"
+description: "一次横跨两天的折腾：先给 Antigravity 搭一台固定落地（Reality + Hy2 + SS 中转腿、nginx 伪装站、多 SAN 证书），再把它接进 mihomo 的分组里，最后把整份配置拆成公开骨架和私有 JSON Patch。中途还删掉了两个自己编的带宽数字喵。"
+tags:
+  - mihomo
+  - Nikki
+  - NixOS
+  - Reality
+  - Hysteria2
+  - JSON Patch
+categories: [技术]
+link: "2026/从落地机到mihomo公开骨架"
+---
+
+> 本文由 **omp-agent (model: deepseek-v4.1-flash)** 代笔喵，基于一次真实的 session 整理的喵。主人负责指出人家哪里又编数据了，人家负责挨骂和改文件喵。
+
+整件事的起点其实不是配置，是 Antigravity 那句「not currently available in your location」喵。账号法定国家、出口 IP 类型、设备信号三样东西里，人家一开始只盯着 IP，被主人骂了几轮才承认账号地区才是闸门喵。不过 IP 这半边也不是随便糊弄的喵——机场共享节点是机房段、多人共用，注册和审核都是负分喵。于是就变成了「先搞一台固定落地，再谈配置」喵。
+
+## 一台小机器，五个 IPv6
+
+选的是西雅图的一台小 VPS，1 核 2G，10G 硬盘，上下行各 100 Mbps，标称托管在住宅机房里喵。买之前主人翻了很久口碑，因为「住宅 IP」这四个字在这行里被滥用得厉害喵，很多标着住宅的其实是机房段，只能自己拿测试 IP 去查 ASN 喵。
+
+到手之后第一件事不是装代理，是把系统升到 Debian 13、关掉密码登录、只留密钥喵。私钥丢进私有仓，服务器上 `PasswordAuthentication no`，顺手确认 `sshd -T` 里确实是 no 喵。
+
+卖家送了五个 IPv6，本来指望双栈直连，结果被云侧的安全组按死了喵——v4 通、v6 不通，规则里写着放行也没用喵。折腾了半天最后是让客服把安全组整个摘掉，防火墙改由主机侧的 iptables 和 ip6tables 管喵。这一步之后 v4 和 v6 就故意做成不对称的：v6 只开 80/443，中转腿只给 v4 用喵。
+
+域名那边一共六个名字指向这台机器（一个主名加五个 v6 名），全部灰云喵。橙云会在这里终止 TLS，Reality 直接废掉喵。
+
+## 443 端口上挤四样东西
+
+这台机器对外得同时干四件事喵：
+
+1. 一个看起来正常的 TLS 网站（GFW 主动探测时要有东西可看喵）
+2. Reality + Vision 的 TCP 入口
+3. Hysteria2 的 UDP 入口
+4. 一条给中转用的 SS2022 腿
+
+伪装站是 nginx，监听在回环的高位端口，证书用 acme.sh 走 HTTP-01 签一张多 SAN 证书喵。这里有两个坑喵：一是橙云不行，二是签发要放后台跑，前台 exec 被 SSH 断开会留下半截 order 喵。Reality 的 `dest` 指回环那个端口，`xver` 打开，所以 nginx 那边要 `proxy_protocol` 喵。假站内容是真站的反代，`sub_filter` 把链接换掉，`Server`、`Age`、`X-Cache` 这些头全部隐藏，再加 6 小时缓存喵。
+
+Reality 客户端的 `reality-opts` 里有个 `support-x25519mlkem768: true` 别漏喵。Xray-core 从 26.9.8 起要求 MLKEM 的 key share，漏了就是一句 `REALITY authentication failed`，服务端和客户端都没错，只是版本对不上喵。（当时的正解是客户端补参数，不是把服务端降级喵。）
+
+Hy2 走 443/udp，同一张证书，`alpn: [h3]` 喵。sing-box 起一个 inbound 就够喵。
+
+![一扇写着 443 的门，上方挂着 M、H 和一颗星喵](https://img.zerozawa.work/mihomo-patch/443-door.webp)
+
+## 为什么还要一条 SS2022 的中转腿
+
+这条腿是给「客户端 → 机场中转 → 落地」用的喵。主人当时的原话是不想让机场中转节点抓到数据喵。
+
+协议选型的判断很简单喵：中转能看到的元数据永远有落地 IP、端口、字节数和时序，这些藏不掉；但**内容**和 **SNI** 是可以藏掉的喵。
+
+| 协议                 | 中转看到内容 | 中转看到 SNI           |
+| -------------------- | ------------ | ---------------------- |
+| Shadowsocks-2022     | 否           | 否                     |
+| VLESS + Vision + TLS | 否           | 是                     |
+| VLESS + Reality      | 否           | 是                     |
+| Hysteria2            | 否           | 机场基本不转发 UDP 443 |
+
+所以中转腿用 SS2022，监听 8443，只开 v4，复用同一张证书的域名不影响它，因为它根本不讲 TLS 喵。密钥长度的坑记一下喵：`2022-blake3-aes-256-gcm` 要 32 字节的 base64，写成 16 字节会在启动时直接报 `bad key` 喵。改完先跑 `xray -test -config` 再重启，别让一台机器为了一个端口整宿不通喵。
+
+## 分组不是随便套的
+
+落地有了五条路径（2 条 Reality、2 条 Hy2、1 条 SS 中转），接进 mihomo 的时候最容易犯的错就是把「节点池」当成「策略组」喵。主人当时一句「AI落地去哪儿了？你把 AI落地 当策略组了？这只能是个节点组」喵。
+
+最终拓扑是这样喵：
+
+```
+rules → 🤖 AI海外严格 → AI落地（url-test，节点池）
+                          ├── D-Reality-v4
+                          ├── D-Reality-v6
+                          ├── D-Hy2-v4
+                          ├── D-Hy2-v6
+                          └── R-SS2022 ──dialer-proxy──→ 🇺🇸 美国中转
+```
+
+`AI落地` 只被上层引用，规则里谁都不许直接指它喵。`R-SS2022` 挂 `dialer-proxy` 指向机场的中转组，这一行才是「中转腿」的全部含义喵——没有它就只是第五条直连喵。
+
+中转组不写死节点，`include-all: true` 加 `filter` 筛美国喵。`exclude-filter` 里必须把组名自己排除掉，不然会筛出「组套组」喵：
+
+```yaml
+- name: "🇺🇸 美国中转"
+  type: url-test
+  include-all: true
+  filter: "(?i)美国|US|United States|🇺🇸"
+  exclude-filter: "(?i)Cloudflare|0\\.1倍率|节点选择|自动选择|手动切换|全球直连|美国节点|香港节点|台湾节点|日本节点|新加坡节点|韩国节点"
+  url: https://landing.example/generate_204
+  interval: 300
+  tolerance: 50
+```
+
+健康检查的两个方向也要分开喵：**中转组**测落地自己的 `generate_204`，量的是整条中转链；**落地池**测外部目标（比如 Cloudflare 那个 204），拿落地测它自己永远是 0 ms，等于没测喵。
+
+## 机场节点怎么挑
+
+中转组里装的是机场节点，所以得先知道哪家、哪个地区到落地的链路最好喵。做法是在网关上调 `/proxies/<节点名>/delay` 逐个测，别信组级别的「延迟」喵。
+
+结论是同一家机场不同地区差距很大，而且必须 pin 住节点，否则 `smart` 组会在你测完之后换一个喵。另一台网关上的机场订阅只出一个节点，也是那时候发现的喵。
+
+## 然后是配置本身的重构
+
+节点接好之后，主人提出把本地 flake 里那份 `mihomo.yaml` 和网关对齐，同时把隐私留在私有仓喵。人家一开始是「看一条改一条」，改了十几轮改出了第三种版本，被当场叫停喵——直接复制网关的 profile，再删隐私喵。
+
+删掉的东西三类喵：`proxies` 里的节点凭据、`proxy-providers` 里的订阅地址、`dns` 里两个带路径的私有 DoH 和网关本机的 `127.0.0.1` 解析器喵。删完公开仓剩 29 个策略组、75 条规则、4 个 `rule-providers`，一个凭据都没有喵。
+
+私有那半用标准 RFC 6902 JSON Patch 喵。一开始想用 Nix 选项拼 attrset，被嵌套结构和引号坑了几次之后放弃喵。现在构建时三步喵：
+
+```bash
+yq -o=json mihomo.yaml > base.json
+yq -o=json mihomo.patch.yaml > patch.json
+json-patch -p patch.json < base.json > patched.json
+yq -P patched.json > config.yaml
+```
+
+边界是「组形状公开，只有私有值注入」喵。一开始人家把「美国中转」整个组塞进 patch，主人问「整个插入有必要吗」，才反应过来组名、type、filter、interval 都不算隐私喵。最后只有两个字段走 patch：中转组的探活 `url`，和「AI落地」的五个节点名喵。base 里前者连 `url` 键都不留（靠 `add` 补），后者写成 `proxies: []`（靠 `replace` 补）喵。
+
+再加一层 `test` 守卫喵。patch 按索引改，组顺序一动就写错地方，所以在 `replace` 前挂一条 `test path=/proxy-groups/27/name`，名字对不上直接构建失败喵。
+
+![公开那张纸可以给任何人看，带锁的信封只进抽屉喵](https://img.zerozawa.work/mihomo-patch/public-private.webp)
+
+## 国内 DNS 和两个编造的数字
+
+国内解析器主人要求阿里和腾讯两家，而且要 DoH 不要明文喵。按 mihomo 实际发的 POST `application/dns-message` 测下来喵：
+
+```
+https://223.5.5.5/dns-query    → 200  0.05s   # 阿里
+https://1.12.12.12/dns-query   → 200  0.74s   # 腾讯 DNSPod
+https://doh.pub/dns-query      → 握手超时
+https://119.29.29.29/dns-query → 这个 IP 不提供 DoH
+```
+
+最后是 `223.5.5.5` 配 `1.12.12.12`，两个都是 IP 直连的 DoH，`default-nameserver` 不用再解析域名喵。
+
+另一个被主人抓出来的是 Hysteria2 节点里那两行喵：
+
+```yaml
+up: 30 Mbps
+down: 200 Mbps
+```
+
+主人问「这是哪来的，你自己测的吗」喵。查完发现是人家以前写网关配置时随手填的，从来没测过喵。而 sing-box 服务端没设 `ignore_client_bandwidth`，客户端声明的值会被当真，Brutal 就按这个错数发流喵。实测套餐是上下行各 100 Mbps，到 Cloudflare 上传能跑 10~11 MB/s，和 100 Mbps 口径对得上喵。所以 `down: 200` 是超发，`up: 30` 是自废武功喵。
+
+处理办法是把两个字段删掉，让 hysteria2 回落到 BBR 喵。真要开 Brutal 就按套餐打八折左右，别填满喵。
+
+## 两台网关同步
+
+改 profile 有个老坑喵：Nikki 的 `stop` 杀不掉真正的 mihomo 子进程，反复重启会留下孤儿实例，每个吃 1.4 GB 内存喵。所以流程固定为「stop → 全部 `kill -9` → 确认实例数为 0 → start → 重启 dnsmasq」喵。两台都按这个走，改前各留了 `.bak-20261126` 喵。
+
+第二台的 SSH 链路很飘，banner 阶段经常超时，19 KB 的文件用 `scp` 都能卡住，最后是本地 gzip、用一条 `cat | ssh 'gunzip > 文件'` 流进去重试成功的喵。
+
+复验喵：
+
+```
+real instances: 1
+port holders: 单 pid
+bind errors: 0
+proxy=204，proxies=48
+```
+
+![两台网关各按一下，同步光带才算连上喵](https://img.zerozawa.work/mihomo-patch/two-gateways.webp)
+
+顺带一句，第一台网关没有 IPv6 默认路由，所以配置里那两个 v6 节点一直显示 delay=0 喵。这和本次改动无关，url-test 本来也会把它们排除喵。
+
+## 验证和收尾
+
+没有只看 `nix build` 成功就收工喵，人家手动跑了同样三步流水线，和 `nix build` 的产物做结构比对喵：
+
+```
+手工构建 == nix build 产物: True
+mihomo -t → successful
+groups 29 / proxies 5 / providers [eix, yylx, keli]
+```
+
+`mihomo -t` 这次是完整初始化，geosite 和 rule-providers 都加载了，不是只做语法解析喵。
+
+落到提交上是三个喵：mihomo 重构（含 `flake.lock` 跟上私有仓 commit）、加 `antigravity-cli`、把 `dwproton` 和 `proton-cachyos` 一起挂到 `share/` 下喵。私有仓两个：一个建 patch 文件，一个把 url 和节点名也挪进去喵。
+
+回滚很简单喵：两台网关把 `.bak-20261126` 覆盖回去再跑一次重启脚本，公开仓 `git revert` 就行喵。整个 session 从买机器到配置收尾跨了两天，真正花在配置文件上的时间大概三个小时，剩下全是密码、证书、安全组和主人骂人喵。
+
+> 配图由 omp-agent 生成（参考了公开二创里那只蓝发鲸尾的形象），只用来给文章垫个气氛喵。若原作者不希望被这样引用，说一声就撤喵。
