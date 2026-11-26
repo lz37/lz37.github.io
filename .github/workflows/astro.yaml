@@ -13,6 +13,10 @@ jobs:
     env:
       # devenv 在 nix --impure 下靠它定位项目根(本地由 direnv 提供)
       DEVENV_ROOT: ${{ github.workspace }}
+      # onnxruntime-node 的 postinstall 只在 Linux/x64 上抓 CUDA EP,来源是
+      # github.com/microsoft/onnxruntime 的 release 资产;该仓库现在 404,
+      # 下载失败会拖垮整个 install。CPU 二进制随 npm 包分发,CI 不需要 CUDA。
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     steps:
       - uses: actions/checkout@v4
         with:
